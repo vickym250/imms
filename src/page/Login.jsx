@@ -186,7 +186,7 @@ export default function Login() {
           <div className="text-center mb-8">
 
             <div className="mx-auto mb-6 h-[76px] w-[76px] rounded-[24px] bg-gradient-to-br from-violet-500 to-purple-700 flex items-center justify-center text-white text-4xl font-black shadow-lg shadow-purple-900/40">
-              B
+              V
             </div>
 
             <h2 className="text-3xl font-extrabold text-slate-100">

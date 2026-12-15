@@ -3,11 +3,38 @@ import { localDB } from "./localDB";
 
 const activeDownloads = new Map();
 
-export async function cacheStudentPhoto(student) {
-  const studentId = student.docId || student.id;
-  const photoURL = student.photoURL;
+// =====================================
+// GET STUDENT PHOTO DETAILS
+// =====================================
 
-  if (!studentId || !photoURL) return false;
+function getStudentInfo(student) {
+  const studentId = student?.docId || student?.id;
+
+  const photoURL =
+    student?.photoURL ||
+    student?.photoUrl ||
+    student?.photo ||
+    student?.image ||
+    student?.imageUrl;
+
+  if (!studentId || !photoURL) return null;
+
+  return {
+    studentId: String(studentId),
+    photoURL: String(photoURL),
+  };
+}
+
+// =====================================
+// CACHE SINGLE STUDENT PHOTO
+// =====================================
+
+export async function cacheStudentPhoto(student) {
+  const info = getStudentInfo(student);
+
+  if (!info) return false;
+
+  const { studentId, photoURL } = info;
 
   if (activeDownloads.has(studentId)) {
     return activeDownloads.get(studentId);
@@ -17,7 +44,7 @@ export async function cacheStudentPhoto(student) {
     try {
       const existing = await localDB.photos.get(studentId);
 
-      // Same URL and existing blob: no need to download again
+      // Same photo already cached
       if (
         existing?.photoURL === photoURL &&
         existing?.blob
@@ -25,6 +52,7 @@ export async function cacheStudentPhoto(student) {
         return true;
       }
 
+      // Download only when not cached or URL changed
       const response = await fetch(photoURL);
 
       if (!response.ok) {
@@ -37,6 +65,7 @@ export async function cacheStudentPhoto(student) {
         throw new Error("Invalid image format");
       }
 
+      // Save image in IndexedDB
       await localDB.photos.put({
         studentId,
         photoURL,
@@ -46,7 +75,12 @@ export async function cacheStudentPhoto(student) {
 
       return true;
     } catch (error) {
-      console.error("Photo download failed:", studentId, error);
+      console.error(
+        "Student photo download failed:",
+        studentId,
+        error
+      );
+
       return false;
     }
   })();
@@ -60,24 +94,53 @@ export async function cacheStudentPhoto(student) {
   }
 }
 
-export async function cacheAllStudentPhotos(students, onProgress) {
-  const list = students.filter(
-    (student) =>
-      student.photoURL && (student.docId || student.id)
-  );
+// =====================================
+// CACHE ALL STUDENT PHOTOS
+// =====================================
+
+export async function cacheAllStudentPhotos(
+  students = [],
+  onProgress
+) {
+  if (!Array.isArray(students)) {
+    throw new Error("Students must be an array");
+  }
+
+  // Remove duplicate student IDs
+  const uniqueStudents = new Map();
+
+  for (const student of students) {
+    const info = getStudentInfo(student);
+
+    if (info) {
+      uniqueStudents.set(info.studentId, student);
+    }
+  }
+
+  const list = [...uniqueStudents.values()];
 
   let completed = 0;
   let failed = 0;
 
-  // Send initial progress immediately
-  onProgress?.({
-    total: list.length,
-    completed,
-    failed,
-    remaining: list.length,
-    percentage: list.length === 0 ? 100 : 0,
-  });
+  const reportProgress = () => {
+    const total = list.length;
+    const processed = completed + failed;
 
+    onProgress?.({
+      total,
+      completed,
+      failed,
+      remaining: total - processed,
+      percentage: total
+        ? Math.round((processed / total) * 100)
+        : 100,
+      loading: processed < total,
+    });
+  };
+
+  reportProgress();
+
+  // Download 5 photos simultaneously
   for (let i = 0; i < list.length; i += 5) {
     const batch = list.slice(i, i + 5);
 
@@ -93,34 +156,56 @@ export async function cacheAllStudentPhotos(students, onProgress) {
       }
     });
 
-    onProgress?.({
-      total: list.length,
-      completed,
-      failed,
-      remaining: list.length - completed - failed,
-      percentage: list.length
-        ? Math.round(((completed + failed) / list.length) * 100)
-        : 100,
-    });
+    reportProgress();
   }
 
-  const result = {
+  return {
     total: list.length,
     completed,
     failed,
     remaining: 0,
     percentage: 100,
+    loading: false,
   };
-
-  console.log("Photo Cache Complete:", result);
-
-  return result;
 }
+
+// =====================================
+// GET STUDENT PHOTO BLOB
+// =====================================
 
 export async function getStudentPhotoBlob(studentId) {
-  const photo = await localDB.photos.get(studentId);
+  if (!studentId) return null;
+
+  const photo = await localDB.photos.get(String(studentId));
+
   return photo?.blob || null;
 }
+
+// =====================================
+// GET STUDENT PHOTO LOCAL URL
+// =====================================
+
+export async function getStudentPhotoURL(studentId) {
+  const blob = await getStudentPhotoBlob(studentId);
+
+  if (!blob) return null;
+
+  return URL.createObjectURL(blob);
+}
+
+// =====================================
+// DELETE STUDENT PHOTO
+// =====================================
+
+export async function deleteStudentPhotoCache(studentId) {
+  if (!studentId) return;
+
+  await localDB.photos.delete(String(studentId));
+}
+
+// =====================================
+// PHOTO CACHE STATISTICS
+// =====================================
 
 export async function getPhotoCacheStats() {
   const photos = await localDB.photos.toArray();

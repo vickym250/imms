@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { db } from '../firebase';
-import { doc, updateDoc, setDoc, arrayUnion, deleteField } from 'firebase/firestore';
+import { doc, updateDoc, setDoc, arrayUnion, deleteField, runTransaction } from 'firebase/firestore';
 import { localDB, getLocalCollection } from '../lib/localDB';
 import { User, Loader2, Printer, PlusCircle, Trash2, Users, CheckCircle2, Calendar, UserMinus, UserCheck, Bus, Pencil, Check, X, Search, Receipt } from 'lucide-react';
 import FeesReceipt from '../component/Fess';
@@ -23,6 +23,7 @@ const StudentBilling = () => {
   const [activeSession, setActiveSession] = useState("");
   const [showReceipt, setShowReceipt] = useState(false);
   const [receiptData, setReceiptData] = useState(null);
+  const [pendingPrintWindow, setPendingPrintWindow] = useState(null);
 
   const [selectedMonths, setSelectedMonths] = useState({}); 
   const [uncheckedItems, setUncheckedItems] = useState({}); 
@@ -32,6 +33,10 @@ const StudentBilling = () => {
   const [amountReceived, setAmountReceived] = useState("");
   const [discount, setDiscount] = useState(""); 
   const [paymentMode, setPaymentMode] = useState("Cash");
+
+  // Receipt paper settings are selected here on the Billing page.
+  const [printSize, setPrintSize] = useState("A4");
+  const [printOrientation, setPrintOrientation] = useState("portrait");
 
   // --- MANUAL FEE EDIT STATE ---
   const [editingItem, setEditingItem] = useState(null); // { studentId, feeKey }
@@ -106,11 +111,37 @@ const StudentBilling = () => {
       const studentSession = studentDoc.session;
       setActiveSession(studentSession);
 
-      const members = allStudents
-        .filter(s => s.parentId === studentDoc.parentId &&
-          s.session === studentSession && !s.deletedAt)
-        .map(s => ({ ...s, id: s.docId || s.id }));
+      // Build the family list using the canonical Firestore document ID.
+      // Do not group students with an empty/missing parentId: undefined === undefined
+      // would otherwise incorrectly combine unrelated students into one family.
+      const primaryStudentId = String(studentDoc.docId || studentDoc.id || id);
+      const primaryParentId = String(studentDoc.parentId || "").trim();
+      const uniqueMembersById = new Map();
 
+      allStudents.forEach((student) => {
+        const studentId = String(student.docId || student.id || "").trim();
+        if (!studentId || student.deletedAt) return;
+        if (String(student.session || "").trim() !== String(studentSession || "").trim()) return;
+
+        const sameStudent = studentId === primaryStudentId;
+        const sameFamily = primaryParentId &&
+          String(student.parentId || "").trim() === primaryParentId;
+
+        // If parentId is missing on the primary student, show only that student.
+        if (!sameStudent && !sameFamily) return;
+
+        // Map guarantees one visible card per Firestore student document ID,
+        // even if IndexedDB returns duplicate rows for the same document.
+        uniqueMembersById.set(studentId, { ...student, id: studentId });
+      });
+
+      // Ensure the currently opened student is present even if the local
+      // collection snapshot is temporarily behind the individual local read.
+      if (!uniqueMembersById.has(primaryStudentId)) {
+        uniqueMembersById.set(primaryStudentId, { ...studentDoc, id: primaryStudentId });
+      }
+
+      const members = Array.from(uniqueMembersById.values());
       setFamilyMembers(members);
 
       const feeMap = new Map(
@@ -124,14 +155,26 @@ const StudentBilling = () => {
       });
       setTotalPaidInPast(paidTotal);
 
+      // Match plans by className + sessionId, not by Firestore document ID.
+      // Example: fee_plans/{sessionId}__{encodedClassName}
+      // { className: "Class 1-A", sessionId: "2026-27", fees: { Monthly: 600 } }
       const rates = {};
-      const planMap = new Map(
-        allFeePlans.map(plan => [plan.docId || plan.id, plan])
-      );
-      [...new Set(members.map(member => member.className))].forEach(className => {
-        const plan = planMap.get(className);
-        if (plan) rates[className] = plan;
+
+      [...new Set(
+        members
+          .map(member => String(member.className || "").trim())
+          .filter(Boolean)
+      )].forEach(className => {
+        const plan = allFeePlans.find(item =>
+          String(item.className || "").trim().toLowerCase() ===
+            className.toLowerCase() &&
+          String(item.sessionId || "").trim() ===
+            String(studentSession || "").trim()
+        );
+
+        rates[className] = plan?.fees || {};
       });
+
       setFeeRatesMap(rates);
       setFeeSchedules(allFeeMaster);
     } catch (error) {
@@ -187,37 +230,55 @@ const StudentBilling = () => {
     }
   };
 
-  // Kisi bhi purane Receipt Number se us family ka pata lagao aur us family ke
-  // primary student (jiska yahaan history entry mila) ki Family Billing page
-  // par navigate kar do — receipt popup NAHI khulega, seedha billing page
-  // open hoga taaki wahin se aage fees manage ki ja sake.
+  // Receipt number se us student ko find karo jiske record me receipt saved hai.
+  // Us student ki Family Billing page open hogi, jahan parentId + session ke
+  // basis par poori family load hoti hai.
   const handleSearchReceipt = async () => {
-    const searchId = receiptSearchId.trim();
+    let searchId = String(receiptSearchId || "").trim();
     if (!searchId) return toast.error("Receipt Number daalein!");
+
+    // User 15 likhe to active session ke saath 2026-27/15 banega.
+    // User 2026-27/15 likhe to wahi full receipt ID use hogi.
+    if (/^\d+$/.test(searchId)) {
+      if (!activeSession) {
+        return toast.error("Active session load nahi hua. Dobara try karein!");
+      }
+      searchId = `${String(activeSession).trim()}/${searchId}`;
+    }
+
     setSearchingReceipt(true);
     try {
       const allFeeRecords = await getLocalDocs("feesManage");
       let foundStudentId = null;
 
       for (const record of allFeeRecords) {
-        if ((record.history || []).some(h => h.receiptId === searchId)) {
+        const history = Array.isArray(record.history) ? record.history : [];
+        const matchedReceipt = history.some(entry =>
+          String(entry.receiptId || "").trim() === searchId
+        );
+
+        if (matchedReceipt) {
           foundStudentId = record.docId || record.id;
           break;
         }
       }
 
       if (!foundStudentId) {
-        toast.error("Ye Receipt Number local data mein nahi mila!");
+        toast.error(`Receipt ${searchId} local data mein nahi mili. Pehle data sync karein!`);
         return;
       }
 
-      if (foundStudentId === id) {
-        toast.success("Ye isi family ka receipt hai, family already open hai!");
-        setReceiptSearchId("");
+      setReceiptSearchId("");
+
+      if (String(foundStudentId) === String(id)) {
+        // Current student ki family already open hai; fresh local data reload karo.
+        await fetchData();
+        toast.success("Is receipt ki Family Billing already open hai!");
       } else {
+        // Found student ko primary bana kar navigate karne se uska parentId
+        // aur active session use hoga, aur poori family load hogi.
         navigate(location.pathname.replace(id, foundStudentId));
-        setReceiptSearchId("");
-        toast.success("Family billing khul rahi hai...");
+        toast.success("Receipt mil gayi! Puri Family Billing khul rahi hai...");
       }
     } catch (error) {
       console.error("Local receipt search error:", error);
@@ -357,7 +418,7 @@ const StudentBilling = () => {
 
       const studentSelected = selectedMonths[student.id] || [];
       const studentUnchecked = uncheckedItems[student.id] || [];
-      const rates = feeRatesMap[student.className] || {};
+      const rates = feeRatesMap[String(student.className || "").trim()] || {};
       const customRates = student.customFeeRates || {};
       
       let studentItems = [];
@@ -366,8 +427,24 @@ const StudentBilling = () => {
         const customRate = customRates[feeKey];
         const hasOverride = customRate !== undefined && customRate !== null;
         const rate = hasOverride ? Number(customRate) : planRate;
-        const schedule = feeSchedules.find(s => s.name.toLowerCase().trim() === feeKey.toLowerCase().trim());
-        const count = studentSelected.filter(m => !schedule || !schedule.months || schedule.months.length === 0 || schedule.months.includes(m)).length;
+        // fee_master documents may have months/amount but no name field.
+        // If no matching named schedule exists, count every selected month.
+        const schedule = feeSchedules.find(s => {
+          const scheduleName = String(
+            s.name || s.feeName || s.title || ""
+          ).trim().toLowerCase();
+
+          return scheduleName &&
+            scheduleName === feeKey.toLowerCase().trim();
+        });
+
+        const allowedMonths = Array.isArray(schedule?.months)
+          ? schedule.months
+          : [];
+
+        const count = studentSelected.filter(month =>
+          allowedMonths.length === 0 || allowedMonths.includes(month)
+        ).length;
         
         if (rate > 0 && count > 0) {
           studentItems.push({ 
@@ -413,28 +490,97 @@ const StudentBilling = () => {
     return { totalOldBalance, currentBillTotal, studentWiseBreakdown };
   }, [familyMembers, selectedMonths, feeRatesMap, feeSchedules, uncheckedItems, extraCharges, excludedStudents]);
 
-  const netPayable = (billDetails.currentBillTotal + billDetails.totalOldBalance) - Number(discount || 0);
+  const grossPayable = Math.max(
+    0,
+    billDetails.currentBillTotal + billDetails.totalOldBalance
+  );
+  const safeDiscount = Math.min(
+    grossPayable,
+    Math.max(0, Number(discount) || 0)
+  );
+  const netPayable = grossPayable - safeDiscount;
   const finalNewBalance = netPayable - Number(amountReceived || 0);
 
   const isMonthSelected = billDetails.studentWiseBreakdown.some(s => (selectedMonths[s.studentId]?.length > 0));
   const canPay = (isMonthSelected || billDetails.totalOldBalance > 0) && Number(amountReceived) > 0;
 
   const handleSaveAndPrint = async () => {
-    if (!amountReceived || Number(amountReceived) < 0) {
-        return toast.error("Received Amount bharein!");
+    if (amountReceived === "" || !Number.isFinite(Number(amountReceived)) || Number(amountReceived) <= 0) {
+        return toast.error("Received Amount 0 se zyada bharein!");
     }
-
+    // Open print tab during the actual button click so Chrome allows it.
+    const printTab = window.open("", "_blank");
+    if (!printTab) {
+      toast.error("Print popup blocked hai. Is site ke liye pop-ups allow karein.");
+      return;
+    }
+    printTab.document.write("<title>Preparing fee receipt...</title><p style='font-family:Arial;padding:24px'>Fee receipt prepare ho rahi hai...</p>");
+    printTab.document.close();
+    setPendingPrintWindow(printTab);
     setIsProcessing(true);
     try {
       const currentTime = new Date().toISOString();
-      const receiptId = `REC-${Date.now()}`;
-      
-      let remainingCash = Number(amountReceived || 0);
-      let remainingDiscount = Number(discount || 0);
 
-      const sortedStudents = [...familyMembers].sort((a, b) => 
-        a.id === id ? -1 : b.id === id ? 1 : 0
+      // Filhaal school mein sirf ek hi operator hai: Admin.
+      // Receipt aur feesManage history mein collector ka naam Admin save hoga.
+      const collectedBy = "Admin";
+      const collectedByRole = "admin";
+      const collectedByUid = null;
+
+      // Allocate unique receipt numbers separately for each student.
+      if (!activeSession) throw new Error("Academic session missing. Receipt generate nahi hui.");
+
+      const sessionKey = String(activeSession).trim();
+      const counterRef = doc(db, "receiptCounters", `${encodeURIComponent(sessionKey)}__AUTO`);
+      const allExistingFeeRecords = await getLocalDocs("feesManage");
+      let highestExistingNumber = 0;
+      const receiptPrefix = `${sessionKey}/`;
+      allExistingFeeRecords.forEach(record => {
+        (record.history || []).forEach(entry => {
+          const oldReceiptId = String(entry.receiptId || "").trim();
+          if (oldReceiptId.startsWith(receiptPrefix)) {
+            const suffix = oldReceiptId.slice(receiptPrefix.length);
+            if (/^\d+$/.test(suffix)) highestExistingNumber = Math.max(highestExistingNumber, Number(suffix));
+          }
+        });
+      });
+
+      let remainingCash = Number(amountReceived || 0);
+      let remainingDiscount = safeDiscount;
+
+      // Never process the same student document twice in one payment.
+      const uniquePaymentStudents = Array.from(
+        new Map(familyMembers.map(student => [String(student.id), student])).values()
       );
+      const sortedStudents = uniquePaymentStudents
+        .filter(student => !excludedStudents[student.id])
+        .sort((a, b) => a.id === id ? -1 : b.id === id ? 1 : 0);
+
+      const studentsToProcess = sortedStudents.filter(student => {
+        const breakdown = billDetails.studentWiseBreakdown.find(b => b.studentId === student.id);
+        return Boolean(breakdown?.items?.some(item => item.isChecked)) ||
+          Number(student.currentBalance || 0) > 0 ||
+          (student.id === id && extraCharges.length > 0);
+      });
+
+      if (studentsToProcess.length === 0) {
+        throw new Error("Kisi bhi student ki payable fee select nahi hai.");
+      }
+
+      const firstAllocatedNumber = await runTransaction(db, async transaction => {
+        const counterSnap = await transaction.get(counterRef);
+        const savedLastNumber = counterSnap.exists() ? Number(counterSnap.data().lastNumber || 0) : 0;
+        const firstNumber = Math.max(savedLastNumber, highestExistingNumber) + 1;
+        const lastNumber = firstNumber + studentsToProcess.length - 1;
+        transaction.set(counterRef, {
+          sessionId: sessionKey,
+          lastNumber: Math.max(savedLastNumber, highestExistingNumber, lastNumber),
+          updatedAt: new Date()
+        }, { merge: true });
+        return firstNumber;
+      });
+
+      const receiptBatch = [];
 
       // NEW: keep track of the primary (currently-open) student's final balance
       // so any leftover cash after everyone is settled can be parked as an
@@ -442,8 +588,9 @@ const StudentBilling = () => {
       let primaryStudentFinalBalance = 0;
       let primaryStudentSeen = false;
 
-      for (const studentObj of sortedStudents) {
-        if (excludedStudents[studentObj.id]) continue;
+      for (let studentIndex = 0; studentIndex < studentsToProcess.length; studentIndex++) {
+        const studentObj = studentsToProcess[studentIndex];
+        const receiptId = `${sessionKey}/${firstAllocatedNumber + studentIndex}`;
 
         const studentMonths = selectedMonths[studentObj.id] || [];
         const breakdown = billDetails.studentWiseBreakdown.find(b => b.studentId === studentObj.id);
@@ -484,6 +631,12 @@ const StudentBilling = () => {
 
         const historyEntry = {
           receiptId,
+          studentId: studentObj.id,
+          studentName: studentObj.name || "",
+          className: studentObj.className || "",
+          collectedBy,
+          collectedByRole,
+          collectedByUid,
           months: studentMonths.length > 0 ? studentMonths.sort((a, b) => monthsList.indexOf(a) - monthsList.indexOf(b)) : ["Dues Payment"],
           allCharges: displayCharges,
           paidAt: currentTime,
@@ -496,6 +649,37 @@ const StudentBilling = () => {
           balanceAfterThis: studentNewFinalBalance,
           session: activeSession 
         };
+
+        const studentPayMonth = studentMonths.length > 0
+          ? studentMonths.slice().sort((a, b) => monthsList.indexOf(a) - monthsList.indexOf(b)).join(", ")
+          : "Dues Payment";
+
+        receiptBatch.push({
+          receiptId,
+          studentId: studentObj.id,
+          name: studentObj.name,
+          studentClass: studentObj.className,
+          collectedBy,
+          collectedByRole,
+          collectedByUid,
+          studentWiseBreakdown: [{
+            studentId: studentObj.id,
+            studentName: studentObj.name,
+            className: studentObj.className,
+            items: displayCharges
+          }],
+          extraCharges: studentObj.id === id ? extraCharges : [],
+          discount: studentDiscApplied,
+          received: studentCashApplied,
+          oldBalance: oldBal,
+          currentTotal: newBill,
+          netPayable: afterDiscountDue,
+          paymentMode,
+          balance: studentNewFinalBalance,
+          paidAt: currentTime,
+          payMonth: studentPayMonth,
+          session: activeSession
+        });
 
         const feeRef = doc(db, "feesManage", studentObj.id);
         const localFeeRecord = await getLocalDoc("feesManage", studentObj.id);
@@ -533,6 +717,8 @@ const StudentBilling = () => {
           primaryStudentFinalBalance = studentNewFinalBalance;
         }
 
+        // Student document keeps only quick status/balance fields.
+        // Full payment history and receipt details live ONLY in feesManage/{studentId}.
         const studentUpdate = {
           fees: updatedFees,
           currentBalance: studentNewFinalBalance
@@ -566,31 +752,19 @@ const StudentBilling = () => {
       }
       // =================================
 
-      setReceiptData({
-        receiptId, studentId: id,
-        studentWiseBreakdown: billDetails.studentWiseBreakdown.map(g => {
-            const active = g.items.filter(i => i.isChecked);
-            return {
-                ...g,
-                items: active.length > 0 ? active : [{ name: "Dues Payment", total: amountReceived, count: 1 }]
-            }
-        }),
-        extraCharges, discount: Number(discount || 0), received: Number(amountReceived || 0),
-        oldBalance: billDetails.totalOldBalance, currentTotal: billDetails.currentBillTotal,
-        netPayable, paymentMode, balance: finalNewBalance, paidAt: currentTime,
-        payMonth: isMonthSelected ? [...new Set(Object.values(selectedMonths).flat())].join(", ") : "Dues Clear",
-        session: activeSession
-      });
+      setReceiptData(receiptBatch);
 
       localStorage.removeItem(`selectedMonths_${id}`);
       localStorage.removeItem(`uncheckedItems_${id}`);
       localStorage.removeItem(`excludedStudents_${id}`);
 
       setShowReceipt(true);
-      toast.success("Billing Success!");
+      toast.success(`${receiptBatch.length} separate student receipt(s) generated!`);
     } catch (e) { 
         console.error(e);
-        toast.error("Process failed!"); 
+        if (printTab && !printTab.closed) printTab.close();
+        setPendingPrintWindow(null);
+        toast.error(e?.message || "Process failed!"); 
     }
     setIsProcessing(false);
   };
@@ -599,7 +773,7 @@ const StudentBilling = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 p-4 font-sans text-slate-900">
-      {showReceipt && receiptData && <FeesReceipt {...receiptData} onClose={handleCloseReceipt} />}
+      {showReceipt && receiptData && <FeesReceipt receiptBatch={receiptData} onClose={handleCloseReceipt} initialPrintSize={printSize} initialOrientation={printOrientation} autoPrint printWindow={pendingPrintWindow} />}
 
       <div className={`max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6 ${showReceipt ? 'hidden' : ''}`}>
         <div className="lg:col-span-2 space-y-6">
@@ -658,7 +832,7 @@ const StudentBilling = () => {
               value={receiptSearchId}
               onChange={(e) => setReceiptSearchId(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') handleSearchReceipt(); }}
-              placeholder="Receipt Number daalein (e.g. REC-1735567890123)"
+              placeholder={`Receipt Number (e.g. 1 ya ${activeSession || "2026-27"}/1)`}
               className="flex-1 bg-slate-50 border p-3 rounded-xl outline-none focus:border-indigo-500 font-bold text-sm"
             />
             <button
@@ -876,6 +1050,41 @@ const StudentBilling = () => {
                   {finalNewBalance < 0 ? "New Family Advance" : "New Family Balance Due"}
                 </p>
                 <p className="text-3xl font-black font-mono">₹{Math.abs(finalNewBalance).toFixed(2)}</p>
+            </div>
+
+            {/* RECEIPT PAPER SETTINGS - selected on Billing page */}
+            <div className="rounded-2xl border-2 border-indigo-100 bg-indigo-50/60 p-4 space-y-3">
+              <div>
+                <p className="text-xs font-black uppercase tracking-wider text-indigo-700">Receipt Print Settings</p>
+                <p className="text-[10px] font-semibold text-slate-500">Paper size yahin select karein; receipt preview isi setting ke saath khulega.</p>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Paper Size</label>
+                  <select
+                    value={printSize}
+                    onChange={(e) => setPrintSize(e.target.value)}
+                    className="w-full rounded-xl border border-indigo-200 bg-white p-3 text-sm font-black outline-none focus:border-indigo-500"
+                  >
+                    <option value="A4">A4</option>
+                    <option value="A5">A5</option>
+                    <option value="80mm">80mm Thermal</option>
+                    <option value="58mm">58mm Thermal</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-bold uppercase text-slate-500">Orientation</label>
+                  <select
+                    value={printOrientation}
+                    disabled={printSize === "80mm" || printSize === "58mm"}
+                    onChange={(e) => setPrintOrientation(e.target.value)}
+                    className="w-full rounded-xl border border-indigo-200 bg-white p-3 text-sm font-black outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-400"
+                  >
+                    <option value="portrait">Portrait</option>
+                    <option value="landscape">Landscape</option>
+                  </select>
+                </div>
+              </div>
             </div>
 
             <button 

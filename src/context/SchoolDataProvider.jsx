@@ -43,19 +43,16 @@ const initialPhotoProgress = {
 export function SchoolDataProvider({ children }) {
   const [data, setData] = useState({});
   const [loading, setLoading] = useState(true);
-
   const [syncStatus, setSyncStatus] = useState("connecting");
 
   const [initialSyncComplete, setInitialSyncComplete] =
     useState(false);
 
-  const [syncProgress, setSyncProgress] = useState(
-    initialSyncProgress
-  );
+  const [syncProgress, setSyncProgress] =
+    useState(initialSyncProgress);
 
-  const [photoProgress, setPhotoProgress] = useState(
-    initialPhotoProgress
-  );
+  const [photoProgress, setPhotoProgress] =
+    useState(initialPhotoProgress);
 
   const generationRef = useRef(0);
   const stopSyncRef = useRef(null);
@@ -66,9 +63,8 @@ export function SchoolDataProvider({ children }) {
     const unsubscribeAuth = onAuthStateChanged(
       auth,
       async (user) => {
-        const currentGeneration = ++generationRef.current;
+        const generation = ++generationRef.current;
 
-        // Previous Firebase listeners stop.
         if (stopSyncRef.current) {
           stopSyncRef.current();
           stopSyncRef.current = null;
@@ -88,7 +84,7 @@ export function SchoolDataProvider({ children }) {
           try {
             await clearLocalRecords();
           } catch (error) {
-            console.error("Local data clear failed:", error);
+            console.error("Local clear error:", error);
           }
 
           return;
@@ -98,32 +94,24 @@ export function SchoolDataProvider({ children }) {
         setSyncStatus("connecting");
 
         try {
-          // Pehle local IndexedDB data load karo.
           const localData = await getAllLocalData(COLLECTIONS);
 
           if (
             !active ||
-            currentGeneration !== generationRef.current
-          ) {
-            return;
-          }
+            generation !== generationRef.current
+          ) return;
 
           setData(localData);
           setLoading(false);
           setSyncStatus("syncing");
 
-          console.log("Local data loaded");
-
-          // Firebase live sync start.
           const stop = startAllSync(
-            // 1. Collection update callback
+            // Collection data update
             (collectionName, updatedData) => {
               if (
                 !active ||
-                currentGeneration !== generationRef.current
-              ) {
-                return;
-              }
+                generation !== generationRef.current
+              ) return;
 
               setData((previous) => ({
                 ...previous,
@@ -131,14 +119,12 @@ export function SchoolDataProvider({ children }) {
               }));
             },
 
-            // 2. Error callback
+            // Error callback
             (collectionName, error) => {
               if (
                 !active ||
-                currentGeneration !== generationRef.current
-              ) {
-                return;
-              }
+                generation !== generationRef.current
+              ) return;
 
               console.error(
                 "Collection sync error:",
@@ -149,14 +135,12 @@ export function SchoolDataProvider({ children }) {
               setSyncStatus("error");
             },
 
-            // 3. All initial collections completed
+            // Initial sync complete
             (result) => {
               if (
                 !active ||
-                currentGeneration !== generationRef.current
-              ) {
-                return;
-              }
+                generation !== generationRef.current
+              ) return;
 
               const completed = result?.completed || [];
               const failed = result?.failed || [];
@@ -178,14 +162,12 @@ export function SchoolDataProvider({ children }) {
               );
             },
 
-            // 4. Student photo progress
+            // Photo progress
             (progress) => {
               if (
                 !active ||
-                currentGeneration !== generationRef.current
-              ) {
-                return;
-              }
+                generation !== generationRef.current
+              ) return;
 
               setPhotoProgress({
                 total: progress.total ?? 0,
@@ -197,14 +179,12 @@ export function SchoolDataProvider({ children }) {
               });
             },
 
-            // 5. Live collection progress
+            // Collection progress
             (progress) => {
               if (
                 !active ||
-                currentGeneration !== generationRef.current
-              ) {
-                return;
-              }
+                generation !== generationRef.current
+              ) return;
 
               setSyncProgress({
                 loaded: progress.loaded ?? 0,
@@ -214,19 +194,12 @@ export function SchoolDataProvider({ children }) {
                 completedNames: progress.completedNames ?? [],
                 percentage: progress.percentage ?? 0,
               });
-
-              console.log(
-                "School Data Progress:",
-                progress.processed,
-                "/",
-                progress.total
-              );
             }
           );
 
           if (
             active &&
-            currentGeneration === generationRef.current
+            generation === generationRef.current
           ) {
             stopSyncRef.current = stop;
           } else {
@@ -237,7 +210,7 @@ export function SchoolDataProvider({ children }) {
 
           if (
             active &&
-            currentGeneration === generationRef.current
+            generation === generationRef.current
           ) {
             setSyncStatus("error");
             setLoading(false);

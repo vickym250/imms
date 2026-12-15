@@ -1,43 +1,66 @@
 
 import { collection, onSnapshot } from "firebase/firestore";
-import { db, projectId } from "../firebase";
+import { db, projectId, storage } from "../firebase";
+
 import { localDB } from "./localDB";
-import { cacheAllStudentPhotos } from "./photoCache";
+
+import {
+  cacheAllStudentPhotos,
+} from "./photoCache";
+
+import {
+  cacheFirebaseFolder,
+} from "./localDB";
+
+// =====================================
+// FIREBASE COLLECTIONS
+// =====================================
 
 export const COLLECTIONS = [
-  "students",
-  "teachers",
+  "bus_fees",
   "classes",
-  "sections",
-  "subjects",
-  "attendance",
-  "fees",
   "fee_master",
-  "feesManage",
   "fee_plans",
-  "timetable",
-  "Timetables",
+  "fee_settings",
+  "parents",
+  "school_config",
+  "sessions",
   "settings",
-  "allschooladmin",
+  "students",
+  "subject_mappings",
+  "teachers",
+  "timetablePeriods",
+  "users",
+  "feesManage",
 ];
+
+// =====================================
+// START ALL SYNC
+// =====================================
 
 export function startAllSync(
   onUpdate,
   onError,
   onReady,
   onPhotoProgress,
-  onCollectionProgress
+  onCollectionProgress,
+  onAssetProgress
 ) {
   let stopped = false;
   let readyCalled = false;
+  let photoSyncStarted = false;
+  let assetSyncStarted = false;
 
   const unsubscribers = [];
   const completed = new Set();
   const failed = new Set();
+  const queues = new Map();
 
-  let photoSyncStarted = false;
+  // =====================================
+  // PROGRESS
+  // =====================================
 
-  const notifyCollectionProgress = () => {
+  const notifyProgress = () => {
     if (stopped) return;
 
     const loaded = completed.size;
@@ -52,33 +75,30 @@ export function startAllSync(
       completedNames: [...completed],
       percentage: total
         ? Math.round((processed / total) * 100)
-        : 0,
+        : 100,
     });
   };
+
+  // =====================================
+  // READY
+  // =====================================
 
   const notifyReady = () => {
     if (stopped || readyCalled) return;
 
-    const processed = completed.size + failed.size;
-
-    if (processed !== COLLECTIONS.length) return;
+    if (completed.size + failed.size !== COLLECTIONS.length) {
+      return;
+    }
 
     readyCalled = true;
 
-    const result = {
+    onReady?.({
       completed: [...completed],
       failed: [...failed],
-    };
+    });
 
-    console.log("INITIAL SYNC FINISHED", result);
-
-    onReady?.(result);
-
-    // Photo sync sirf ek baar start hoga.
-    if (!photoSyncStarted) {
-      photoSyncStarted = true;
-      startPhotos();
-    }
+    startPhotos();
+    startSchoolAssets();
   };
 
   const markCompleted = (name) => {
@@ -86,12 +106,7 @@ export function startAllSync(
 
     completed.add(name);
 
-    console.log(
-      `Initial Collection Sync: ${completed.size}/${COLLECTIONS.length}`,
-      name
-    );
-
-    notifyCollectionProgress();
+    notifyProgress();
     notifyReady();
   };
 
@@ -100,92 +115,165 @@ export function startAllSync(
 
     failed.add(name);
 
-    console.error(`Sync failed: ${name}`, error);
+    console.error(`Collection sync failed: ${name}`, error);
 
     onError?.(name, error);
 
-    notifyCollectionProgress();
+    notifyProgress();
     notifyReady();
   };
 
-  // Firestore document changes ko IndexedDB me save karna.
-  const saveSnapshot = async (name, snapshot) => {
+  // =====================================
+  // PUBLISH COLLECTION DATA
+  // =====================================
+
+  const publishCollection = async (name) => {
     if (stopped) return;
 
-    const changes = snapshot.docChanges();
-
-    await localDB.transaction("rw", localDB.records, async () => {
-      for (const change of changes) {
-        if (stopped) return;
-
-        const docId = change.doc.id;
-        const key = `${name}_${docId}`;
-
-        if (change.type === "removed") {
-          await localDB.records.delete(key);
-          continue;
-        }
-
-        await localDB.records.put({
-          key,
-          collection: name,
-          docId,
-          ...change.doc.data(),
-        });
-      }
-    });
-
-    if (stopped) return;
-
-    // Latest complete collection data UI ko dena.
-    const localData = await localDB.records
+    const records = await localDB.records
       .where("collection")
       .equals(name)
       .toArray();
 
-    if (stopped) return;
-
-    onUpdate?.(name, localData);
+    if (!stopped) {
+      onUpdate?.(name, records);
+    }
   };
 
-  // Har collection ka listener.
-  const startCollectionSync = (name) => {
-    let firstSnapshot = true;
-    let writeQueue = Promise.resolve();
+  // =====================================
+  // INITIAL FULL SYNC
+  // =====================================
 
-    console.log("Listening:", name);
+  const initialSync = async (name, snapshot) => {
+    await localDB.transaction(
+      "rw",
+      localDB.records,
+      async () => {
+        await localDB.records
+          .where("collection")
+          .equals(name)
+          .delete();
+
+        const records = snapshot.docs.map((item) => ({
+          ...item.data(),
+          key: `${name}__${item.id}`,
+          collection: name,
+          docId: item.id,
+        }));
+
+        if (records.length > 0) {
+          await localDB.records.bulkPut(records);
+        }
+      }
+    );
+
+    if (!stopped) {
+      await publishCollection(name);
+    }
+  };
+
+  // =====================================
+  // LIVE CHANGES
+  // =====================================
+
+  const liveSync = async (name, snapshot) => {
+    await localDB.transaction(
+      "rw",
+      localDB.records,
+      async () => {
+        for (const change of snapshot.docChanges()) {
+          if (stopped) return;
+
+          const docId = change.doc.id;
+          const key = `${name}__${docId}`;
+
+          if (change.type === "removed") {
+            await localDB.records.delete(key);
+
+            console.log("LOCAL DELETE:", name, docId);
+          } else {
+            await localDB.records.put({
+              ...change.doc.data(),
+              key,
+              collection: name,
+              docId,
+            });
+
+            console.log(
+              "LOCAL SAVE:",
+              change.type,
+              name,
+              docId
+            );
+          }
+        }
+      }
+    );
+
+    if (!stopped) {
+      await publishCollection(name);
+
+      // New or updated student photo URLs
+      if (name === "students") {
+        startPhotos();
+      }
+    }
+  };
+
+  // =====================================
+  // QUEUE SNAPSHOT PROCESSING
+  // =====================================
+
+  const enqueue = (name, task) => {
+    const previous = queues.get(name) || Promise.resolve();
+
+    const next = previous
+      .catch((error) => {
+        console.error("Previous sync queue error:", name, error);
+      })
+      .then(async () => {
+        if (!stopped) {
+          await task();
+        }
+      });
+
+    queues.set(name, next);
+
+    return next;
+  };
+
+  // =====================================
+  // COLLECTION LISTENER
+  // =====================================
+
+  const startCollection = (name) => {
+    let firstSnapshot = true;
 
     const unsubscribe = onSnapshot(
       collection(db, name),
+
       (snapshot) => {
         if (stopped) return;
 
-        const isInitialSnapshot = firstSnapshot;
+        const initial = firstSnapshot;
         firstSnapshot = false;
 
-        writeQueue = writeQueue
-          .then(async () => {
-            if (stopped) return;
-
-            await saveSnapshot(name, snapshot);
-
-            if (stopped) return;
-
-            if (isInitialSnapshot) {
-              markCompleted(name);
-            }
-          })
-          .catch((error) => {
-            if (isInitialSnapshot) {
-              markFailed(name, error);
-            } else {
-              console.error(
-                `Realtime update failed: ${name}`,
-                error
-              );
-            }
-          });
+        enqueue(name, async () => {
+          if (initial) {
+            await initialSync(name, snapshot);
+            markCompleted(name);
+          } else {
+            await liveSync(name, snapshot);
+          }
+        }).catch((error) => {
+          if (initial) {
+            markFailed(name, error);
+          } else if (!stopped) {
+            onError?.(name, error);
+          }
+        });
       },
+
       (error) => {
         markFailed(name, error);
       }
@@ -194,99 +282,187 @@ export function startAllSync(
     unsubscribers.push(unsubscribe);
   };
 
-  // Initial collection listeners start.
-  const start = () => {
-    console.log("Firebase Sync Started");
-    console.log("Firebase Project:", projectId);
+  // =====================================
+  // STUDENT PHOTO SYNC
+  // =====================================
 
-    notifyCollectionProgress();
+  let photoSyncRunning = false;
+  let photoSyncPending = false;
 
-    COLLECTIONS.forEach((name) => {
-      if (stopped) return;
-
-      startCollectionSync(name);
-    });
-  };
-
-  // Student photos cache.
   const startPhotos = async () => {
     if (stopped) return;
 
+    if (photoSyncRunning) {
+      photoSyncPending = true;
+      return;
+    }
+
+    photoSyncRunning = true;
+    photoSyncStarted = true;
+
     try {
-      const students = await localDB.records
-        .where("collection")
-        .equals("students")
-        .toArray();
+      do {
+        photoSyncPending = false;
 
-      if (stopped) return;
+        const students = await localDB.records
+          .where("collection")
+          .equals("students")
+          .toArray();
 
-      const photoStudents = students.filter((student) => {
-        const photoURL =
-          student.photoURL ||
-          student.photoUrl ||
-          student.photo ||
-          student.image ||
-          student.imageUrl;
+        if (stopped) return;
 
-        return Boolean(photoURL);
-      });
+        const photoStudents = students.filter((student) => {
+          const url =
+            student.photoURL ||
+            student.photoUrl ||
+            student.photo ||
+            student.image ||
+            student.imageUrl;
 
-      if (photoStudents.length === 0) {
-        onPhotoProgress?.({
-          total: 0,
-          completed: 0,
-          failed: 0,
-          remaining: 0,
-          percentage: 100,
-          loading: false,
+          return Boolean(url);
         });
 
-        return;
-      }
-
-      await cacheAllStudentPhotos(
-        photoStudents,
-        (progress) => {
-          if (stopped) return;
-
+        if (!photoStudents.length) {
           onPhotoProgress?.({
-            total: progress.total ?? 0,
-            completed: progress.completed ?? 0,
-            failed: progress.failed ?? 0,
-            remaining: progress.remaining ?? 0,
-            percentage: progress.percentage ?? 0,
-            loading: progress.loading ?? true,
+            total: 0,
+            completed: 0,
+            failed: 0,
+            remaining: 0,
+            percentage: 100,
+            loading: false,
           });
-        }
-      );
-    } catch (error) {
-      console.error("Photo sync failed:", error);
 
-      onPhotoProgress?.({
-        total: 0,
-        completed: 0,
-        failed: 0,
-        remaining: 0,
-        percentage: 100,
-        loading: false,
-      });
+          continue;
+        }
+
+        onPhotoProgress?.({
+          total: photoStudents.length,
+          completed: 0,
+          failed: 0,
+          remaining: photoStudents.length,
+          percentage: 0,
+          loading: true,
+        });
+
+        await cacheAllStudentPhotos(
+          photoStudents,
+          (progress) => {
+            if (stopped) return;
+
+            onPhotoProgress?.({
+              ...progress,
+              loading: progress.remaining > 0,
+            });
+          }
+        );
+      } while (photoSyncPending && !stopped);
+    } catch (error) {
+      console.error("Student photo sync error:", error);
+      onError?.("student_photos", error);
+    } finally {
+      photoSyncRunning = false;
     }
   };
 
-  start();
+  // =====================================
+  // SCHOOL ASSETS SYNC
+  // =====================================
 
-  // Cleanup function.
-  return () => {
+  const startSchoolAssets = async (forceRefresh = false) => {
+    if (stopped || assetSyncStarted) return;
+
+    assetSyncStarted = true;
+
+    try {
+      onAssetProgress?.({
+        folder: "school_assets",
+        loading: true,
+        completed: 0,
+        total: 0,
+        downloaded: 0,
+        skipped: 0,
+        failed: 0,
+      });
+
+      const result = await cacheFirebaseFolder(
+        storage,
+        "school_assets",
+        (progress) => {
+          if (stopped) return;
+
+          onAssetProgress?.({
+            ...progress,
+            loading: progress.completed < progress.total,
+          });
+        },
+        forceRefresh
+      );
+
+      if (!stopped) {
+        onAssetProgress?.({
+          ...result,
+          loading: false,
+          completed: result.total,
+          percentage: 100,
+        });
+
+        console.log("School assets cached:", result);
+      }
+    } catch (error) {
+      console.error("School assets sync error:", error);
+
+      onAssetProgress?.({
+        folder: "school_assets",
+        loading: false,
+        error: error.message,
+      });
+
+      onError?.("school_assets", error);
+    }
+  };
+
+  // =====================================
+  // MANUAL ASSET REFRESH
+  // =====================================
+
+  const refreshSchoolAssets = async () => {
+    if (stopped) return;
+
+    assetSyncStarted = false;
+
+    await startSchoolAssets(true);
+  };
+
+  // =====================================
+  // START LISTENERS
+  // =====================================
+
+  console.log("Firebase sync started:", projectId);
+
+  notifyProgress();
+
+  COLLECTIONS.forEach((name) => {
+    if (!stopped) {
+      startCollection(name);
+    }
+  });
+
+  // =====================================
+  // STOP LISTENERS
+  // =====================================
+
+  const stopSync = () => {
     stopped = true;
 
     unsubscribers.forEach((unsubscribe) => {
-      try {
-        unsubscribe();
-      } catch (error) {
-        console.error("Unsubscribe error:", error);
-      }
+      unsubscribe();
     });
 
-    console.log("Firebase Sync Stopped");
+    console.log("Firebase sync stopped");
   };
+
+  // Optional manual refresh function
+  stopSync.refreshSchoolAssets = refreshSchoolAssets;
+
+  return stopSync;
 }

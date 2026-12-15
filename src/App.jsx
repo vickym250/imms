@@ -42,6 +42,7 @@ import BulkStudentImport from "./page/ExcelStudentImport";
 import AutoBell from "./page/AutoBell";
 import AdmitCardCenter from "./page/AdmitCardGenerator";
 import AddSession from "./page/AddSession";
+import CreateUser from "./page/CreateUser";
 
 
 // ... (baki imports same rahenge)
@@ -120,6 +121,7 @@ export default function App() {
                         <Route path="/allexcel" element={<BulkStudentImport/>} />
                         <Route path="/autobel" element={<AutoBell/>} />
                         <Route path="/addsession" element={<AddSession/>} />
+                        <Route path="/create-user" element={<CreateUser/>} />
 
                         <Route path="*" element={<Navigate to="/dash" replace />} />
                       </Routes>

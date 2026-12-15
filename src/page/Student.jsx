@@ -54,6 +54,7 @@ export default function StudentList() {
   // States
   const [session, setSession] = useState(CURRENT_ACTIVE_SESSION);
   const [className, setClassName] = useState("All");
+  const [sectionName, setSectionName] = useState("All");
 
   const [open, setOpen] = useState(false);
   const [openRe, setOpenRe] = useState(false);
@@ -82,23 +83,38 @@ export default function StudentList() {
     []
   );
 
-  // Unique class names
+  // Base classes are read from the locally synced classes collection.
+  // A class document may look like: { name: "Class 1-A", baseName: "Class 1", section: "A" }
+  const getBaseClass = (item) => {
+    if (item?.baseName) return String(item.baseName).trim();
+    const name = String(item?.name || "").trim();
+    return name.replace(/\s*[-–]\s*[^-–]+$/, "").trim() || name;
+  };
+
   const schoolClasses = useMemo(() => {
     const names = localClasses
-      .map(item => item.name)
+      .map(getBaseClass)
       .filter(Boolean);
 
     return [...new Set(names)].sort((a, b) =>
-      a.localeCompare(
-        b,
-        undefined,
-        {
-          numeric: true,
-          sensitivity: "base"
-        }
-      )
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })
     );
   }, [localClasses]);
+
+  // Sections belong to the selected base class.
+  const schoolSections = useMemo(() => {
+    if (className === "All") return [];
+
+    const sections = localClasses
+      .filter(item => getBaseClass(item) === className)
+      .map(item => item.section || String(item.name || "").split(/\s*[-–]\s*/).pop())
+      .map(section => String(section || "").trim())
+      .filter(Boolean);
+
+    return [...new Set(sections)].sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" })
+    );
+  }, [localClasses, className]);
 
   // ==========================================
   // LOCAL DATABASE: STUDENTS
@@ -128,15 +144,29 @@ export default function StudentList() {
 
         const matchSession = studentSession === session;
 
+        const studentBaseClass =
+          student.baseClass ||
+          student.baseName ||
+          String(student.className || "").replace(/\s*[-–]\s*[^-–]+$/, "").trim();
+
+        const studentSection = String(
+          student.section || String(student.className || "").split(/\s*[-–]\s*/).pop() || ""
+        ).trim();
+
         const matchClass =
+          className === "All" || studentBaseClass === className;
+
+        const matchSection =
           className === "All" ||
-          student.className === className;
+          sectionName === "All" ||
+          studentSection === sectionName;
 
         const matchDeleted = !student.deletedAt;
 
         return (
           matchSession &&
           matchClass &&
+          matchSection &&
           matchDeleted
         );
       })
@@ -144,7 +174,7 @@ export default function StudentList() {
         ...student,
         id: student.docId
       }));
-  }, [localStudents, session, className]);
+  }, [localStudents, session, className, sectionName]);
 
   // ==========================================
   // SEARCH
@@ -197,7 +227,7 @@ export default function StudentList() {
     newWindow.document.write(`
       <html>
         <head>
-          <title>Student List - ${className}</title>
+          <title>Student List - ${className}${sectionName !== "All" ? ` - ${sectionName}` : ""}</title>
 
           <script src="https://cdn.tailwindcss.com"></script>
 
@@ -228,7 +258,7 @@ export default function StudentList() {
 
         <body>
           <h2 class="text-center font-bold text-lg mb-2 uppercase">
-            Student List - ${className} (${session})
+            Student List - ${className}${sectionName !== "All" ? ` - Section ${sectionName}` : ""} (${session})
           </h2>
 
           ${printContent.innerHTML}
@@ -360,6 +390,7 @@ export default function StudentList() {
             value={className}
             onChange={(e) => {
               setClassName(e.target.value);
+              setSectionName("All");
               setRowsToShow(10);
             }}
             className="border border-slate-300 rounded-md px-2 py-1.5 text-xs md:text-sm font-bold bg-white outline-none focus:ring-2 focus:ring-indigo-500/20"
@@ -369,6 +400,25 @@ export default function StudentList() {
             {schoolClasses.map(cls => (
               <option key={cls} value={cls}>
                 {cls}
+              </option>
+            ))}
+          </select>
+
+          {/* SECTION */}
+
+          <select
+            value={sectionName}
+            onChange={(e) => {
+              setSectionName(e.target.value);
+              setRowsToShow(10);
+            }}
+            disabled={className === "All" || schoolSections.length === 0}
+            className="border border-slate-300 rounded-md px-2 py-1.5 text-xs md:text-sm font-bold bg-white outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:bg-slate-100 disabled:text-slate-400"
+          >
+            <option value="All">All Sections</option>
+            {schoolSections.map(section => (
+              <option key={section} value={section}>
+                Section {section}
               </option>
             ))}
           </select>
